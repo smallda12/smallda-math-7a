@@ -1091,9 +1091,9 @@ table.compare tr:nth-child(even) td { background: #f8fafc; }
   margin-bottom: 8px;
 }
 .review-tip-blocks {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr));
-  gap: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
 }
 .review-launch-box {
   margin-top: 22px;
@@ -1143,3 +1143,23 @@ table.compare tr:nth-child(even) td { background: #f8fafc; }
   padding: 10px 12px;
 }
 .review-analysis-item.weak { border-color: #fcd34d; background: #fffbeb; }
+.review-trap-box { align-items: flex-start; }
+.review-trap-body { flex: 1; min-width: 0; }
+.review-trap-heading { font-weight: 900; margin-bottom: 6px; }
+.review-trap-lead { font-weight: 700; margin-bottom: 6px; opacity: 0.9; }
+.review-trap-list {
+  margin: 0;
+  padding-left: 1.25em;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  line-height: 1.75;
+}
+.review-tip-blocks ul {
+  margin: 0;
+  padding-left: 1.25em;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  line-height: 1.75;
+}

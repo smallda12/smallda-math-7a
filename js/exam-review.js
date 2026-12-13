@@ -35,6 +35,53 @@ function getChapterSelectionState(selectedKeys, chap) {
   };
 }
 
+function formatTrapHtml(trap) {
+  if (!trap) return "";
+  const text = String(trap).trim();
+
+  // 1. 優先依圈號 ①②③... 拆分
+  let parts = text.split(/(?=[①②③④⑤⑥⑦⑧⑨⑩])/).map((s) => s.trim()).filter(Boolean);
+  if (parts.length >= 2) {
+    const hasLead = !/^[①②③④⑤⑥⑦⑧⑨⑩]/.test(parts[0]);
+    const lead = hasLead ? parts.shift() : "";
+    return `
+      ${lead ? `<div class="review-trap-lead">${lead}</div>` : ""}
+      <ul class="review-trap-list">
+        ${parts.map((p) => `<li>${p}</li>`).join("")}
+      </ul>
+    `;
+  }
+
+  // 2. 其次依 (1) / （1） 拆分
+  parts = text.split(/(?=[（(]\d+[）)])/).map((s) => s.trim()).filter(Boolean);
+  if (parts.length >= 2) {
+    const hasLead = !/^[（(]\d+[）)]/.test(parts[0]);
+    const lead = hasLead ? parts.shift() : "";
+    return `
+      ${lead ? `<div class="review-trap-lead">${lead}</div>` : ""}
+      <ul class="review-trap-list">
+        ${parts.map((p) => `<li>${p}</li>`).join("")}
+      </ul>
+    `;
+  }
+
+  // 3. 若無編號但有中文分號「；」拆出多條重點
+  const semiParts = text.split("；").map((s) => s.trim()).filter(Boolean);
+  if (semiParts.length >= 2) {
+    return `
+      <ul class="review-trap-list">
+        ${semiParts.map((p) => `<li>${p}</li>`).join("")}
+      </ul>
+    `;
+  }
+
+  return `
+    <ul class="review-trap-list">
+      <li>${text}</li>
+    </ul>
+  `;
+}
+
 function matchSectionCode(itemSec, selectedSecCodes) {
   if (!itemSec) return false;
   if (selectedSecCodes.has(itemSec)) return true;
@@ -399,9 +446,12 @@ export function renderReviewView(container, curriculum, chaptersMap, options = {
 
                       ${
                         showTrap
-                          ? `<div class="callout callout-trap" style="margin:10px 0;">
+                          ? `<div class="callout callout-trap review-trap-box" style="margin:10px 0;">
                               <div class="callout-ico">⚠️</div>
-                              <div><strong>必避考點陷阱：</strong>${sec.trap}</div>
+                              <div class="review-trap-body">
+                                <div class="review-trap-heading">必避考點陷阱</div>
+                                ${formatTrapHtml(sec.trap)}
+                              </div>
                             </div>`
                           : ""
                       }
