@@ -200,6 +200,10 @@ function buildClozeQuestions(chap, chosenSecs, globalKwPool) {
   return results;
 }
 
+function isQuestionLike(text) {
+  return /[？?]|^(為何|為什麼|請問|如何|怎麼|哪些|什麼)|嗎[？?]?$|舉.*例/.test(text);
+}
+
 function buildFlashcardQuestions(chap, chosenSecs, allSecsChosen, globalFlashcards) {
   const chosenCodes = new Set(chosenSecs.map((s) => s.code));
   const unitCards = (allSecsChosen
@@ -213,14 +217,16 @@ function buildFlashcardQuestions(chap, chosenSecs, allSecsChosen, globalFlashcar
   unitCards.forEach((card, ci) => {
     const qText = stripHtml(card.q);
     const aText = stripHtml(card.a);
-    // 優先做「給解答/特徵 → 找對應概念」(反向) 或「給問題 → 找簡潔解答」(正向)
-    const canForward = aText.length >= 3 && aText.length <= 42;
-    const canReverse = qText.length >= 3 && qText.length <= 36;
+    const canForward = aText.length >= 3 && aText.length <= 50;
+    // 只有當 card.q 是「純概念名詞」（非問句）時，才適合出成選項當反向題
+    const canReverse = !isQuestionLike(qText) && qText.length >= 2 && qText.length <= 24;
     if (!canForward && !canReverse) return;
 
     const useReverse = canReverse && (!canForward || Math.random() < 0.45);
     if (useReverse) {
-      const poolQ = poolCards.map((c) => stripHtml(c.q)).filter((t) => t.length >= 3 && t.length <= 40);
+      const poolQ = poolCards
+        .map((c) => stripHtml(c.q))
+        .filter((t) => !isQuestionLike(t) && t.length >= 2 && t.length <= 26);
       const distractors = pickDistractors(qText, poolQ, 3);
       if (distractors.length < 3) return;
       results.push(
@@ -238,10 +244,13 @@ function buildFlashcardQuestions(chap, chosenSecs, allSecsChosen, globalFlashcar
           explain: `對應概念為「${qText}」：${aText}`,
         })
       );
-    } else {
-      const poolA = poolCards.map((c) => stripHtml(c.a)).filter((t) => t.length >= 3 && t.length <= 48);
+    } else if (canForward) {
+      const poolA = poolCards.map((c) => stripHtml(c.a)).filter((t) => t.length >= 3 && t.length <= 55);
       const distractors = pickDistractors(aText, poolA, 3);
       if (distractors.length < 3) return;
+      const stemText = isQuestionLike(qText)
+        ? qText
+        : `關於「${qText}」，下列哪一項說明最正確？`;
       results.push(
         shuffleQuestionOptions({
           _uid: `${chap.id}_dyn_fcF_${ci}`,
@@ -251,10 +260,10 @@ function buildFlashcardQuestions(chap, chosenSecs, allSecsChosen, globalFlashcar
           _sourceType: "🃏 概念配對變形",
           _isDynamic: true,
           sec: card.sec || chap.code,
-          stem: `關於「${qText}」，下列哪一項說明最正確？`,
+          stem: stemText,
           options: [aText, ...distractors],
           answer: 0,
-          explain: `「${qText}」核心重點：${aText}`,
+          explain: `「${qText.replace(/[？?]+$/, "")}」核心重點：${aText}`,
         })
       );
     }
@@ -268,44 +277,70 @@ function buildTableQuestions(chap, chosenSecs) {
   chosenSecs.forEach((sec, si) => {
     const tbl = sec.table;
     if (!tbl || !Array.isArray(tbl.headers) || !Array.isArray(tbl.rows)) return;
-    if (tbl.headers.length < 2 || tbl.rows.length < 2) return;
+    if (tbl.headers.length < 3 || tbl.rows.length < 2) return;
 
-    const allCells = [];
-    tbl.rows.forEach((r) => {
-      for (let c = 1; c < r.length; c++) {
-        const clean = stripHtml(r[c]);
-        if (clean.length >= 2 && clean.length <= 55) allCells.push(clean);
-      }
-    });
-    if (allCells.length < 4) return;
-
+    // 蒐集所有有效儲存格：(rowLabel, colHeader, val)
+    const entries = [];
     tbl.rows.forEach((row, ri) => {
       const rowLabel = stripHtml(row[0]);
       if (!rowLabel) return;
       for (let ci = 1; ci < Math.min(row.length, tbl.headers.length); ci++) {
         const colHeader = stripHtml(tbl.headers[ci]);
-        const ansText = stripHtml(row[ci]);
-        if (!colHeader || ansText.length < 2 || ansText.length > 55) continue;
-
-        const distractors = pickDistractors(ansText, allCells, 3);
-        if (distractors.length < 3) continue;
-
-        results.push(
-          shuffleQuestionOptions({
-            _uid: `${chap.id}_dyn_tbl_${si}_${ri}_${ci}`,
-            _chapId: chap.id,
-            _chapCode: chap.code,
-            _chapTitle: chap.title,
-            _sourceType: "📊 表格比較變形",
-            _isDynamic: true,
-            sec: sec.code,
-            stem: `在「${stripHtml(tbl.title)}」的「${rowLabel}」比較中，下列何者符合「${colHeader}」的特徵或敘述？`,
-            options: [ansText, ...distractors],
-            answer: 0,
-            explain: `出自 ${sec.code} 比較表「${stripHtml(tbl.title)}」：${rowLabel} 的「${colHeader}」為「${ansText}」。`,
-          })
-        );
+        const val = stripHtml(row[ci]);
+        if (!colHeader || val.length < 2 || val.length > 50) continue;
+        entries.push({ ri, ci, rowLabel, colHeader, val });
       }
+    });
+    if (entries.length < 4) return;
+
+    entries.forEach((target) => {
+      const correctOpt = `「${target.colHeader}」的「${target.rowLabel}」：${target.val}`;
+      // 製作「張冠李戴」的錯配誘答（同欄不同列，或同列不同欄，且值確實不同）
+      const wrongCandidates = shuffle(entries)
+        .filter((other) => {
+          if (other.ri === target.ri && other.ci === target.ci) return false;
+          if (other.val === target.val) return false;
+          // 優先同列不同欄，或同欄不同列
+          return other.ri === target.ri || other.ci === target.ci;
+        })
+        .map((other) => `「${target.colHeader}」的「${target.rowLabel}」：${other.val}`);
+
+      // 若同列／同欄不足 3 個，改用其他項目的錯配敘述補齊
+      if (wrongCandidates.length < 3) {
+        for (const other of shuffle(entries)) {
+          if (other.val === target.val) continue;
+          const stmt = `「${target.colHeader}」的「${other.rowLabel}」：${other.val}`;
+          const actual = entries.find((e) => e.ci === target.ci && e.rowLabel === other.rowLabel);
+          if (actual && actual.val === other.val) continue;
+          if (!wrongCandidates.includes(stmt)) wrongCandidates.push(stmt);
+          if (wrongCandidates.length >= 6) break;
+        }
+      }
+
+      const uniqueWrong = [];
+      for (const w of wrongCandidates) {
+        if (w !== correctOpt && !uniqueWrong.includes(w)) {
+          uniqueWrong.push(w);
+          if (uniqueWrong.length === 3) break;
+        }
+      }
+      if (uniqueWrong.length < 3) return;
+
+      results.push(
+        shuffleQuestionOptions({
+          _uid: `${chap.id}_dyn_tbl_${si}_${target.ri}_${target.ci}`,
+          _chapId: chap.id,
+          _chapCode: chap.code,
+          _chapTitle: chap.title,
+          _sourceType: "📊 表格比較變形",
+          _isDynamic: true,
+          sec: sec.code,
+          stem: `關於「${stripHtml(tbl.title)}」，下列配對敘述何者正確？`,
+          options: [correctOpt, ...uniqueWrong],
+          answer: 0,
+          explain: `出自 ${sec.code} 比較表「${stripHtml(tbl.title)}」：${correctOpt}。`,
+        })
+      );
     });
   });
   return results;
