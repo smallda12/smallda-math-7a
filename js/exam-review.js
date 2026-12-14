@@ -82,6 +82,235 @@ function formatTrapHtml(trap) {
   `;
 }
 
+function stripHtml(html) {
+  return String(html || "")
+    .replace(/<[^>]+>/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function canShuffleOptions(options) {
+  if (!Array.isArray(options) || options.length < 2) return false;
+  const ban = /(以上皆|皆是|皆非|皆對|皆錯|均是|均非|均對|\([A-D]\)|（[A-D]）|[A-D]、[A-D])/;
+  return options.every((opt) => !ban.test(stripHtml(opt)));
+}
+
+function shuffleQuestionOptions(q) {
+  if (!canShuffleOptions(q.options) || typeof q.answer !== "number") return q;
+  const indexed = q.options.map((opt, idx) => ({ opt, isAns: idx === q.answer }));
+  const mixed = shuffle(indexed);
+  return {
+    ...q,
+    options: mixed.map((m) => m.opt),
+    answer: mixed.findIndex((m) => m.isAns),
+  };
+}
+
+function extractKeywordsFromSections(sections) {
+  const kws = new Set();
+  const re = /<span[^>]*class=['"]?kw['"]?[^>]*>([\s\S]*?)<\/span>/gi;
+  for (const sec of sections) {
+    for (const blk of sec.blocks || []) {
+      for (const pt of blk.points || []) {
+        let m;
+        re.lastIndex = 0;
+        while ((m = re.exec(String(pt))) !== null) {
+          const clean = stripHtml(m[1]);
+          if (clean.length >= 2 && clean.length <= 16 && !/[。！？]$/.test(clean)) {
+            kws.add(clean);
+          }
+        }
+      }
+    }
+  }
+  return [...kws];
+}
+
+function pickDistractors(target, pool, count = 3) {
+  const tClean = stripHtml(target);
+  const candidates = shuffle(pool).filter((item) => {
+    const c = stripHtml(item);
+    if (!c || c === tClean) return false;
+    if (c.includes(tClean) || tClean.includes(c)) return false;
+    return true;
+  });
+  const picked = [];
+  const seen = new Set([tClean]);
+  for (const cand of candidates) {
+    const c = stripHtml(cand);
+    if (!seen.has(c)) {
+      seen.add(c);
+      picked.push(c);
+      if (picked.length === count) break;
+    }
+  }
+  return picked;
+}
+
+function buildClozeQuestions(chap, chosenSecs, globalKwPool) {
+  const results = [];
+  const kwRe = /<span[^>]*class=['"]?kw['"]?[^>]*>([\s\S]*?)<\/span>/gi;
+  const localKwPool = extractKeywordsFromSections(chosenSecs);
+  const pool = localKwPool.length >= 6 ? localKwPool : globalKwPool;
+
+  chosenSecs.forEach((sec, si) => {
+    (sec.blocks || []).forEach((blk, bi) => {
+      (blk.points || []).forEach((pt, pi) => {
+        const raw = String(pt);
+        const matches = [...raw.matchAll(kwRe)];
+        if (!matches.length) return;
+        const plainFull = stripHtml(raw);
+        if (plainFull.length < 16 || plainFull.length > 130) return;
+
+        // 隨機選這句裡一個適合挖空的關鍵字
+        const validMatches = matches.filter((m) => {
+          const kw = stripHtml(m[1]);
+          return kw.length >= 2 && kw.length <= 16 && !/[。！？]$/.test(kw);
+        });
+        if (!validMatches.length) return;
+
+        const chosenMatch = validMatches[Math.floor(Math.random() * validMatches.length)];
+        const answerKw = stripHtml(chosenMatch[1]);
+        const distractors = pickDistractors(answerKw, pool, 3);
+        if (distractors.length < 3) return;
+
+        // 只挖空被選中的那一次出現，其餘 HTML 標籤剝除
+        const before = stripHtml(raw.slice(0, chosenMatch.index));
+        const after = stripHtml(raw.slice(chosenMatch.index + chosenMatch[0].length));
+        const clozeStem = `${before}【 ＿＿＿＿ 】${after}`;
+
+        results.push(
+          shuffleQuestionOptions({
+            _uid: `${chap.id}_dyn_cloze_${si}_${bi}_${pi}`,
+            _chapId: chap.id,
+            _chapCode: chap.code,
+            _chapTitle: chap.title,
+            _sourceType: "⚡ 靈活填空變形",
+            _isDynamic: true,
+            sec: sec.code,
+            stem: `根據「${sec.code} ${sec.title}」重點，下列敘述畫線空格處應填入何者？<br><span style="display:inline-block;margin-top:8px;font-weight:700;">${clozeStem}</span>`,
+            options: [answerKw, ...distractors],
+            answer: 0,
+            explain: `完整正確敘述：${plainFull}`,
+          })
+        );
+      });
+    });
+  });
+  return results;
+}
+
+function buildFlashcardQuestions(chap, chosenSecs, allSecsChosen, globalFlashcards) {
+  const chosenCodes = new Set(chosenSecs.map((s) => s.code));
+  const unitCards = (allSecsChosen
+    ? chap.flashcards || []
+    : (chap.flashcards || []).filter((f) => matchSectionCode(f.sec, chosenCodes))
+  ).filter((f) => f.q && f.a);
+
+  const poolCards = unitCards.length >= 6 ? unitCards : globalFlashcards;
+  const results = [];
+
+  unitCards.forEach((card, ci) => {
+    const qText = stripHtml(card.q);
+    const aText = stripHtml(card.a);
+    // 優先做「給解答/特徵 → 找對應概念」(反向) 或「給問題 → 找簡潔解答」(正向)
+    const canForward = aText.length >= 3 && aText.length <= 42;
+    const canReverse = qText.length >= 3 && qText.length <= 36;
+    if (!canForward && !canReverse) return;
+
+    const useReverse = canReverse && (!canForward || Math.random() < 0.45);
+    if (useReverse) {
+      const poolQ = poolCards.map((c) => stripHtml(c.q)).filter((t) => t.length >= 3 && t.length <= 40);
+      const distractors = pickDistractors(qText, poolQ, 3);
+      if (distractors.length < 3) return;
+      results.push(
+        shuffleQuestionOptions({
+          _uid: `${chap.id}_dyn_fcR_${ci}`,
+          _chapId: chap.id,
+          _chapCode: chap.code,
+          _chapTitle: chap.title,
+          _sourceType: "🃏 概念配對變形",
+          _isDynamic: true,
+          sec: card.sec || chap.code,
+          stem: `下列哪一個核心概念最符合此說明？<br><span style="display:inline-block;margin-top:8px;font-weight:700;">「${aText}」</span>`,
+          options: [qText, ...distractors],
+          answer: 0,
+          explain: `對應概念為「${qText}」：${aText}`,
+        })
+      );
+    } else {
+      const poolA = poolCards.map((c) => stripHtml(c.a)).filter((t) => t.length >= 3 && t.length <= 48);
+      const distractors = pickDistractors(aText, poolA, 3);
+      if (distractors.length < 3) return;
+      results.push(
+        shuffleQuestionOptions({
+          _uid: `${chap.id}_dyn_fcF_${ci}`,
+          _chapId: chap.id,
+          _chapCode: chap.code,
+          _chapTitle: chap.title,
+          _sourceType: "🃏 概念配對變形",
+          _isDynamic: true,
+          sec: card.sec || chap.code,
+          stem: `關於「${qText}」，下列哪一項說明最正確？`,
+          options: [aText, ...distractors],
+          answer: 0,
+          explain: `「${qText}」核心重點：${aText}`,
+        })
+      );
+    }
+  });
+
+  return results;
+}
+
+function buildTableQuestions(chap, chosenSecs) {
+  const results = [];
+  chosenSecs.forEach((sec, si) => {
+    const tbl = sec.table;
+    if (!tbl || !Array.isArray(tbl.headers) || !Array.isArray(tbl.rows)) return;
+    if (tbl.headers.length < 2 || tbl.rows.length < 2) return;
+
+    const allCells = [];
+    tbl.rows.forEach((r) => {
+      for (let c = 1; c < r.length; c++) {
+        const clean = stripHtml(r[c]);
+        if (clean.length >= 2 && clean.length <= 55) allCells.push(clean);
+      }
+    });
+    if (allCells.length < 4) return;
+
+    tbl.rows.forEach((row, ri) => {
+      const rowLabel = stripHtml(row[0]);
+      if (!rowLabel) return;
+      for (let ci = 1; ci < Math.min(row.length, tbl.headers.length); ci++) {
+        const colHeader = stripHtml(tbl.headers[ci]);
+        const ansText = stripHtml(row[ci]);
+        if (!colHeader || ansText.length < 2 || ansText.length > 55) continue;
+
+        const distractors = pickDistractors(ansText, allCells, 3);
+        if (distractors.length < 3) continue;
+
+        results.push(
+          shuffleQuestionOptions({
+            _uid: `${chap.id}_dyn_tbl_${si}_${ri}_${ci}`,
+            _chapId: chap.id,
+            _chapCode: chap.code,
+            _chapTitle: chap.title,
+            _sourceType: "📊 表格比較變形",
+            _isDynamic: true,
+            sec: sec.code,
+            stem: `在「${stripHtml(tbl.title)}」的「${rowLabel}」比較中，下列何者符合「${colHeader}」的特徵或敘述？`,
+            options: [ansText, ...distractors],
+            answer: 0,
+            explain: `出自 ${sec.code} 比較表「${stripHtml(tbl.title)}」：${rowLabel} 的「${colHeader}」為「${ansText}」。`,
+          })
+        );
+      }
+    });
+  });
+  return results;
+}
+
 function matchSectionCode(itemSec, selectedSecCodes) {
   if (!itemSec) return false;
   if (selectedSecCodes.has(itemSec)) return true;
@@ -96,6 +325,24 @@ function collectScopeData(readyChapters, selectedKeys) {
   let totalPoints = 0;
   let totalTraps = 0;
 
+  // 先蒐集所選範圍的全局關鍵字與學習卡池，作為小範圍誘答補充
+  const globalSections = [];
+  const globalFlashcards = [];
+  for (const chap of readyChapters) {
+    const secs = chap.sections || [];
+    const chosenSecs = secs.filter((s) => isSectionSelected(selectedKeys, chap.id, s.id));
+    if (!chosenSecs.length) continue;
+    globalSections.push(...chosenSecs);
+    const chosenCodes = new Set(chosenSecs.map((s) => s.code));
+    const allSecsChosen = chosenSecs.length === secs.length;
+    const fc = (allSecsChosen
+      ? chap.flashcards || []
+      : (chap.flashcards || []).filter((f) => matchSectionCode(f.sec, chosenCodes))
+    ).filter((f) => f.q && f.a);
+    globalFlashcards.push(...fc);
+  }
+  const globalKwPool = extractKeywordsFromSections(globalSections);
+
   for (const chap of readyChapters) {
     const secs = chap.sections || [];
     const chosenSecs = secs.filter((s) => isSectionSelected(selectedKeys, chap.id, s.id));
@@ -104,30 +351,43 @@ function collectScopeData(readyChapters, selectedKeys) {
     const allSecsChosen = chosenSecs.length === secs.length;
     const chosenCodes = new Set(chosenSecs.map((s) => s.code));
 
-    // 收集題庫
+    // 收集原題庫（選項隨機洗牌）
     const quizPool = (allSecsChosen
       ? chap.quiz || []
       : (chap.quiz || []).filter((q) => matchSectionCode(q.sec, chosenCodes))
-    ).map((q, i) => ({
-      ...q,
-      _uid: `${chap.id}_q_${q.id ?? i}`,
-      _chapId: chap.id,
-      _chapCode: chap.code,
-      _chapTitle: chap.title,
-      _sourceType: "觀念測驗",
-    }));
+    ).map((q, i) =>
+      shuffleQuestionOptions({
+        ...q,
+        _uid: `${chap.id}_q_${q.id ?? i}`,
+        _chapId: chap.id,
+        _chapCode: chap.code,
+        _chapTitle: chap.title,
+        _sourceType: "觀念測驗",
+        _isDynamic: false,
+      })
+    );
 
     const examPool = (allSecsChosen
       ? chap.exams || []
       : (chap.exams || []).filter((e) => matchSectionCode(e.sec, chosenCodes))
-    ).map((e, i) => ({
-      ...e,
-      _uid: `${chap.id}_e_${e.id ?? i}`,
-      _chapId: chap.id,
-      _chapCode: chap.code,
-      _chapTitle: chap.title,
-      _sourceType: e.year || "會考／素養",
-    }));
+    ).map((e, i) =>
+      shuffleQuestionOptions({
+        ...e,
+        _uid: `${chap.id}_e_${e.id ?? i}`,
+        _chapId: chap.id,
+        _chapCode: chap.code,
+        _chapTitle: chap.title,
+        _sourceType: e.year || "會考／素養",
+        _isDynamic: false,
+      })
+    );
+
+    // 動態生成變形題（填空＋學習卡配對＋表格比較）
+    const dynamicPool = [
+      ...buildClozeQuestions(chap, chosenSecs, globalKwPool),
+      ...buildFlashcardQuestions(chap, chosenSecs, allSecsChosen, globalFlashcards),
+      ...buildTableQuestions(chap, chosenSecs),
+    ];
 
     const unitBlocksCount = chosenSecs.reduce(
       (sum, s) => sum + (s.blocks || []).reduce((bSum, b) => bSum + (b.points || []).length, 0),
@@ -142,35 +402,53 @@ function collectScopeData(readyChapters, selectedKeys) {
       sections: chosenSecs,
       allSecsChosen,
       pool: [...quizPool, ...examPool],
+      dynamicPool,
     });
   }
 
-  const totalQuestions = selectedUnits.reduce((sum, u) => sum + u.pool.length, 0);
+  const totalClassicQuestions = selectedUnits.reduce((sum, u) => sum + u.pool.length, 0);
+  const totalDynamicQuestions = selectedUnits.reduce((sum, u) => sum + u.dynamicPool.length, 0);
   return {
     selectedUnits,
     totalPoints,
     totalTraps,
-    totalQuestions,
+    totalQuestions: totalClassicQuestions,
+    totalDynamicQuestions,
+    totalAllQuestions: totalClassicQuestions + totalDynamicQuestions,
   };
 }
 
-function drawBalancedQuestions(selectedUnits, limit) {
-  const pools = selectedUnits
-    .map((u) => shuffle(u.pool))
+function drawBalancedQuestions(selectedUnits, limit, examMode = "flexible") {
+  const unitPools = selectedUnits
+    .map((u) => {
+      if (examMode === "classic") {
+        return shuffle(u.pool);
+      }
+      // 靈活變形挑戰：每個單元交錯混搭「動態變形題」與「經典題庫（已洗牌選項）」
+      const dyn = shuffle(u.dynamicPool || []);
+      const cls = shuffle(u.pool || []);
+      const mixed = [];
+      while (dyn.length || cls.length) {
+        if (dyn.length) mixed.push(dyn.pop());
+        if (cls.length) mixed.push(cls.pop());
+        if (dyn.length && Math.random() < 0.35) mixed.push(dyn.pop());
+      }
+      return mixed;
+    })
     .filter((p) => p.length > 0);
 
   if (limit === "all") {
-    return shuffle(pools.flat());
+    return shuffle(unitPools.flat());
   }
 
   const target = Number(limit) || 15;
   const picked = [];
   let cursor = 0;
 
-  while (picked.length < target && pools.some((p) => p.length > 0)) {
-    const pool = pools[cursor % pools.length];
+  while (picked.length < target && unitPools.some((p) => p.length > 0)) {
+    const pool = unitPools[cursor % unitPools.length];
     if (pool.length > 0) {
-      picked.push(pool.pop());
+      picked.push(pool.shift());
     }
     cursor++;
   }
@@ -195,6 +473,7 @@ export function renderReviewView(container, curriculum, chaptersMap, options = {
   let step = "scope"; // "scope" | "tips" | "test"
   let tipsTab = "all"; // "all" | "trap" | "points"
   let questionLimit = "15"; // "10" | "15" | "20" | "all"
+  let examMode = "flexible"; // "flexible" | "classic"
   let testQuestions = [];
   let picks = {};
   let submitted = false;
@@ -395,7 +674,7 @@ export function renderReviewView(container, curriculum, chaptersMap, options = {
       return;
     }
 
-    const totalAvail = scope.totalQuestions;
+    const totalAvail = examMode === "flexible" ? scope.totalAllQuestions : scope.totalQuestions;
     const countOptions = [10, 15, 20].filter((n) => n < totalAvail);
     if (questionLimit !== "all" && Number(questionLimit) > totalAvail) {
       questionLimit = countOptions.length ? String(countOptions[countOptions.length - 1]) : "all";
@@ -488,10 +767,17 @@ export function renderReviewView(container, curriculum, chaptersMap, options = {
           <div>
             <h3 style="margin:0 0 4px;">🔥 準備好驗收成果了嗎？</h3>
             <p class="muted" style="margin:0;">
-              從所選範圍（共 ${totalAvail} 題題庫）均衡抽題，進行考前最終模擬測驗！
+              已備妥 <strong>${scope.totalQuestions}</strong> 題經典題庫 ＋ <strong>${scope.totalDynamicQuestions}</strong> 題範圍變形題，每次抽題皆會重排選項順序！
             </p>
           </div>
           <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+            <label class="review-count-label">
+              出題模式：
+              <select id="rvExamMode" class="review-select">
+                <option value="flexible" ${examMode === "flexible" ? "selected" : ""}>🎲 靈活變形挑戰（題庫＋動態變形）</option>
+                <option value="classic" ${examMode === "classic" ? "selected" : ""}>📝 經典題庫（原題庫＋選項洗牌）</option>
+              </select>
+            </label>
             <label class="review-count-label">
               測驗題數：
               <select id="rvQuestionLimit" class="review-select">
@@ -533,6 +819,14 @@ export function renderReviewView(container, curriculum, chaptersMap, options = {
       render();
     });
 
+    const modeSel = container.querySelector("#rvExamMode");
+    if (modeSel) {
+      modeSel.addEventListener("change", () => {
+        examMode = modeSel.value;
+        render();
+      });
+    }
+
     const limitSel = container.querySelector("#rvQuestionLimit");
     if (limitSel) {
       limitSel.addEventListener("change", () => {
@@ -544,7 +838,8 @@ export function renderReviewView(container, curriculum, chaptersMap, options = {
     if (startBtn) {
       startBtn.addEventListener("click", () => {
         if (options.stopSpeech) options.stopSpeech();
-        testQuestions = drawBalancedQuestions(scope.selectedUnits, questionLimit);
+        const freshScope = collectScopeData(readyChapters, selectedKeys);
+        testQuestions = drawBalancedQuestions(freshScope.selectedUnits, questionLimit, examMode);
         picks = {};
         submitted = false;
         isWrongRetry = false;
@@ -750,7 +1045,8 @@ export function renderReviewView(container, curriculum, chaptersMap, options = {
     const newBtn = container.querySelector("#rvNewPaper");
     if (newBtn) {
       newBtn.addEventListener("click", () => {
-        testQuestions = drawBalancedQuestions(scope.selectedUnits, questionLimit);
+        const freshScope = collectScopeData(readyChapters, selectedKeys);
+        testQuestions = drawBalancedQuestions(freshScope.selectedUnits, questionLimit, examMode);
         picks = {};
         submitted = false;
         isWrongRetry = false;
